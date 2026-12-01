@@ -26,6 +26,9 @@ Targets (targets.yaml, switched at runtime by /active_target):
   mode pose  : e.g. workstation -> /workstation_pose = object pose in the pelvis frame, stamped with
                the detection's image time and published only when a new detection arrives
 Detections whose bbox does not match the active target's `size` are ignored (stale output after a switch).
+No new valid detection for `stale_s` (default 1 s, wall time; the tracker returns NaN while it re-estimates):
+the wireframe, axes and grasp markers are no longer drawn (a "pose stale" note instead). The grasp targets are
+still published from the last good pose, as before (the sequencer needs them while the hands hide the box).
 
 Subscribes:
   /tracking/output  - vision_msgs/Detection3DArray
@@ -316,10 +319,13 @@ class PoseOverlayVisualizerTracking(Node):
 
         self.declare_parameter('targets_file', '')
         self.declare_parameter('target', 'klt_box')   # initial target, /active_target overrides
+        self.declare_parameter('stale_s', 1.0)        # s without a new valid detection: stop drawing the pose
+        self.stale_s = float(self.get_parameter('stale_s').value)
         self.targets = load_targets(self.get_parameter('targets_file').value or None)
 
         self.latest_pose       = None
         self.latest_stamp      = None   # image time of the detection (TF is looked up at this time)
+        self.latest_rx         = 0.0    # wall time the last valid detection arrived
         self.latest_box_size   = None
         self.last_publish_time = 0.0
         self.MIN_INTERVAL      = 0.05   # 20 Hz cap
@@ -457,6 +463,7 @@ class PoseOverlayVisualizerTracking(Node):
             self.latest_pose     = pose
             self.latest_box_size = det.bbox.size
             self.latest_stamp    = msg.header.stamp
+            self.latest_rx       = time.time()
             p = self.latest_pose.position
             s = self.latest_box_size
             self.get_logger().info(
@@ -486,9 +493,14 @@ class PoseOverlayVisualizerTracking(Node):
 
         if self.latest_pose is not None and self.latest_box_size is not None:
             grasp = self.cfg['mode'] == 'grasp'
-            img_bgr, g1_cam, g2_cam, R_box_cam = draw_overlay(
-                img_bgr, self.latest_pose, self.latest_box_size,
+            age = now - self.latest_rx
+            stale = age > self.stale_s        # draw on a scratch copy: the grasp points are still needed below
+            canvas, g1_cam, g2_cam, R_box_cam = draw_overlay(
+                img_bgr.copy() if stale else img_bgr, self.latest_pose, self.latest_box_size,
                 self.fx, self.fy, self.cx, self.cy, grasp)
+            if stale:
+                cv2.putText(img_bgr, f'{self.target} pose stale: no new detection for {age:.0f}s',
+                            (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 165, 255), 2)
             if not grasp:                # pose mode publishes from pose_callback
                 self._publish_image(img_bgr, msg)
                 return

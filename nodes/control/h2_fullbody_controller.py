@@ -16,7 +16,17 @@ Key architectural differences from the earlier h2_rl_policy_node.py:
     (gravity projection), and integrates linear acceleration for linear
     velocity -- NOT an odometry node.
 
-HEAD PITCH OVERRIDE (new):
+HEAD COMMAND (policies trained with the head_cmd input: 106 inputs, found automatically):
+  - The policy moves the head itself; head_cmd (last input) tells it where. At start and after
+    Stop/Play the command starts at the MEASURED head angle (no snap), then slews at head_rate
+    rad/s to the latest /head_pitch_cmd, clamped to the trained HEAD_CMD_MIN..HEAD_CMD_MAX
+    (0 = straight, 0.61 = 35 deg down). It holds its last value: no timeout, no release.
+    ros2 topic pub --once /head_pitch_cmd std_msgs/msg/Float64 "{data: 0.61}"   # camera down
+    ros2 topic pub --once /head_pitch_cmd std_msgs/msg/Float64 "{data: 0.0}"    # straight
+  - policy_io.json next to the policy (--io), when it describes a policy with the same number of
+    inputs, is checked against this file's joint order, default pose, action scale and inputs.
+
+HEAD PITCH OVERRIDE (older policies, 105 inputs):
   - Subscribes to std_msgs/Float64 on `head_pitch_cmd` (radians, joint angle).
   - While commands arrive, head_pitch_joint is overridden: the head slews
     toward the target at `head_rate` rad/s, clamped to
@@ -41,7 +51,7 @@ Confirmed against env.yaml (h2_flat, 2026-05-25_09-21-25 run):
     arms-down walking training, Nov 2026)
 
 Run (start BEFORE pressing Play in Isaac Sim):
-  python3 h2_fullbody_controller.py [--policy policy.pt]
+  python3 h2_fullbody_controller.py [--policy policy.pt] [--io policy_io.json]
   # optional ROS params:
   #   --ros-args -p head_pitch_min:=-0.5 -p head_pitch_max:=0.5 \
   #              -p head_rate:=0.5 -p head_cmd_timeout:=1.0
@@ -53,6 +63,7 @@ Quick head test (robot standing):
 
 import argparse
 import io
+import json
 import math
 import os
 import numpy as np
@@ -75,8 +86,11 @@ _MODELS_DIR = os.path.join(_REPO_ROOT, "models/h2_walking")
 _parser = argparse.ArgumentParser()
 _parser.add_argument("--policy", default="policy.pt",
                      help="policy filename inside models/ (default: policy.pt)")
+_parser.add_argument("--io", default="policy_io.json",
+                     help="export_policy_io.py output inside models/, checked when present (default: policy_io.json)")
 _args, _ = _parser.parse_known_args()
 POLICY_PATH = os.path.join(_MODELS_DIR, _args.policy)
+IO_PATH = os.path.join(_MODELS_DIR, _args.io)
 ACTION_SCALE = 0.5   # confirmed: actions.joint_pos.scale in env.yaml
 DECIMATION = 4       # confirmed: env.yaml decimation (policy runs every 4th tick)
 SIM_DT = 0.005       # confirmed: env.yaml sim.dt
@@ -120,8 +134,11 @@ DEFAULT_JOINT_POS = {
 }
 
 HEAD_PITCH_JOINT = "head_pitch_joint"
+HEAD_CMD_MIN, HEAD_CMD_MAX = 0.0, 0.61   # trained head_cmd range (mdp/head_command.py, = h2_balance)
 
-OBS_DIM = 3 + 3 + 3 + 3 + NUM_JOINTS + NUM_JOINTS + NUM_JOINTS  # 105
+OBS_DIM = 3 + 3 + 3 + 3 + NUM_JOINTS + NUM_JOINTS + NUM_JOINTS  # 105; head_cmd policies: + 1
+OBS_TERMS = ["base_lin_vel", "base_ang_vel", "projected_gravity", "velocity_commands",
+             "joint_pos", "joint_vel", "actions"]  # env.yaml policy group order; head_cmd policies add "head_cmd"
 
 
 # ============================================================================
@@ -176,6 +193,9 @@ class H2FullbodyController(Node):
         self._head_last_msg = None      # rclpy Time of last valid command
         self._head_meas = float(self.default_pos[self._head_idx])  # measured
         self._head_releasing_logged = False
+        self._head_cmd = 0.0            # head_cmd policies: commanded head pitch (policy input), slewed
+        self._head_goal = None          # head_cmd policies: latest /head_pitch_cmd (None = hold)
+        self._head_need_init = True     # head_cmd policies: start the command at the measured angle
 
         # --- ROS interfaces ---
         sim_qos_profile = rclpy.qos.QoSProfile(
@@ -203,13 +223,18 @@ class H2FullbodyController(Node):
 
         self.policy_path = self.get_parameter('policy_path').value
         self.load_policy()
+        self._obs_dim = self._policy_input_dim()
+        self._head_cmd_mode = self._obs_dim == OBS_DIM + 1
+        self._check_policy_io(IO_PATH)
 
         self._logger.info(
-            f"Initializing H2FullbodyController: obs_dim={OBS_DIM}, "
+            f"Initializing H2FullbodyController: obs_dim={self._obs_dim}, "
             f"action_dim={NUM_JOINTS}, decimation={self._decimation} | "
-            f"head override on '{g('head_pitch_topic')}' "
-            f"range [{self._head_min:+.2f},{self._head_max:+.2f}] rad, "
-            f"rate {self._head_rate} rad/s, timeout {self._head_timeout}s"
+            + (f"head command on '{g('head_pitch_topic')}' [{HEAD_CMD_MIN:+.2f},{HEAD_CMD_MAX:+.2f}] rad, "
+               f"rate {self._head_rate} rad/s, starts at the measured angle" if self._head_cmd_mode else
+               f"head override on '{g('head_pitch_topic')}' "
+               f"range [{self._head_min:+.2f},{self._head_max:+.2f}] rad, "
+               f"rate {self._head_rate} rad/s, timeout {self._head_timeout}s")
         )
 
     # ------------------------------------------------------------------ inputs
@@ -219,6 +244,13 @@ class H2FullbodyController(Node):
 
     def _head_callback(self, msg: Float64):
         v = float(msg.data)
+        if self._head_cmd_mode:                      # new goal for the head command (held; NaN ignored)
+            if math.isfinite(v):
+                goal = float(np.clip(v, HEAD_CMD_MIN, HEAD_CMD_MAX))
+                if self._head_goal is None or abs(goal - self._head_goal) > 1e-3:
+                    self._logger.info(f"[HEAD] command -> {goal:+.3f} rad" + ("" if goal == v else f" (asked {v:+.3f})"))
+                self._head_goal = goal
+            return
         if not math.isfinite(v):
             # explicit release request
             if self._head_override and self._head_target is not None:
@@ -236,6 +268,17 @@ class H2FullbodyController(Node):
                 f"toward {self._head_target:+.3f} rad")
 
     # ------------------------------------------------------------------ head
+
+    def _update_head_cmd(self):
+        """head_cmd policies, once per policy step: start at the measured angle, then slew to the goal."""
+        if self._head_need_init:
+            self._head_cmd = float(np.clip(self._head_meas, HEAD_CMD_MIN, HEAD_CMD_MAX))
+            self._head_need_init = False
+            self._logger.info(f"[HEAD] command starts at the measured {self._head_cmd:+.3f} rad")
+        if self._head_goal is not None:
+            step = self._head_rate * POLICY_DT
+            self._head_cmd += float(np.clip(self._head_goal - self._head_cmd, -step, step))
+        return self._head_cmd
 
     def _update_head(self):
         """Advance the head override by one policy step.
@@ -274,6 +317,8 @@ class H2FullbodyController(Node):
         self._head_override = False
         self._head_target = None
         self._head_last_msg = None
+        self._head_need_init = True
+        self._head_goal = None
 
     def _tick(self, joint_state: JointState, imu: Imu):
         now = self.get_clock().now().nanoseconds * 1e-9
@@ -318,7 +363,7 @@ class H2FullbodyController(Node):
 
         gravity_b = np.matmul(R_BI, np.array([0.0, 0.0, -1.0]))
 
-        obs = np.zeros(OBS_DIM)
+        obs = np.zeros(self._obs_dim)   # head_cmd policies: last entry set in forward()
         obs[0:3] = self._lin_vel_b
         obs[3:6] = ang_vel_b
         obs[6:9] = gravity_b
@@ -351,8 +396,10 @@ class H2FullbodyController(Node):
     def forward(self, joint_state: JointState, imu: Imu):
         obs = self._compute_observation(joint_state, imu)
         if self._policy_counter % self._decimation == 0:
+            if self._head_cmd_mode:
+                obs[-1] = self._update_head_cmd()
             self.action = self._compute_action(obs)
-            head = self._update_head()
+            head = None if self._head_cmd_mode else self._update_head()
             if head is not None:
                 # Express the override in the policy's action space so that
                 # default_pos + action*scale == head, and last_action obs
@@ -384,6 +431,43 @@ class H2FullbodyController(Node):
         with open(self.policy_path, 'rb') as f:
             buffer = io.BytesIO(f.read())
         self.policy = torch.jit.load(buffer)
+
+    def _policy_input_dim(self):
+        """OBS_DIM + 1 (head_cmd policy) or OBS_DIM, found by trying both."""
+        for n in (OBS_DIM + 1, OBS_DIM):
+            try:
+                with torch.no_grad():
+                    self.policy(torch.zeros(1, n))
+                return n
+            except Exception:
+                continue
+        raise RuntimeError(f"{self.policy_path} takes neither {OBS_DIM} nor {OBS_DIM + 1} inputs")
+
+    def _check_policy_io(self, path):
+        """Compare policy_io.json (export_policy_io.py) with this file's constants, if it is for this policy."""
+        if not os.path.exists(path):
+            self._logger.info(f"{path} not found - skipping the I/O check")
+            return
+        with open(path) as f:
+            pio = json.load(f)
+        names = [n for n, _ in pio["policy_obs_terms"]]
+        dim = sum(int(np.prod(d)) for _, d in pio["policy_obs_terms"])
+        if dim != self._obs_dim:
+            self._logger.warn(f"{path} describes a {dim}-input policy, this one takes {self._obs_dim} - skipping the check")
+            return
+        default = dict(zip(pio["joint_names"], pio["default_joint_pos"]))
+        errors = []
+        if names != OBS_TERMS + (["head_cmd"] if self._head_cmd_mode else []):
+            errors.append(f"inputs {names}")
+        if pio["joint_names"] != JOINT_NAMES or pio["action_joint_names"] != JOINT_NAMES:
+            errors.append("joint order")
+        errors += [f"default {j} {default[j]:+.3f} (here {DEFAULT_JOINT_POS[j]:+.3f})"
+                   for j in JOINT_NAMES if abs(default.get(j, np.inf) - DEFAULT_JOINT_POS[j]) > 1e-4]
+        if any(abs(a - ACTION_SCALE) > 1e-6 for a in pio["action_scale"]) or abs(pio["step_dt"] - POLICY_DT) > 1e-6:
+            errors.append(f"action scale {set(pio['action_scale'])} / step_dt {pio['step_dt']}")
+        if errors:
+            raise RuntimeError(f"{path} does not match this controller: " + "; ".join(errors))
+        self._logger.info(f"{path}: inputs, joint order, default pose and action scale match")
 
     def _get_stamp_prefix(self) -> str:
         import time

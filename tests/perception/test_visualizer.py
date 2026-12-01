@@ -203,3 +203,35 @@ def test_initial_target_parameter(targets_file):
     ros_stubs.Node.overrides = {'targets_file': targets_file, 'target': 'nope'}
     with pytest.raises(SystemExit):
         viz.PoseOverlayVisualizerTracking()
+
+
+# ── stale poses are not drawn ─────────────────────────────────────────────────
+
+def cyan(n):
+    """Pixels of the wireframe colour (BGR 255,255,0 = RGB 0,255,255) in the last overlay image."""
+    img = np.frombuffer(msgs(n, '/tracking_visualization')[-1].data, dtype=np.uint8).reshape(-1, 3)
+    return int(((img == (0, 255, 255)).all(axis=1)).sum())
+
+
+@pytest.mark.parametrize('target, size', [('klt_box', KLT), ('workstation', WS)])
+def test_the_wireframe_is_drawn_while_the_pose_is_fresh_and_not_when_it_goes_stale(node, target, size):
+    node.subs['/active_target'](string(target))
+    feed(node, size)
+    frame(node)
+    assert cyan(node) > 0                                      # fresh: wireframe, axes, text
+    node.latest_rx -= node.stale_s + 1.0                       # no new detection for a while (NaN while re-estimating)
+    frame(node)
+    assert cyan(node) == 0
+    feed(node, size)                                           # the tracker is back
+    frame(node)
+    assert cyan(node) > 0
+
+
+def test_a_stale_pose_still_publishes_the_grasp_targets_for_the_sequencer(node):
+    feed(node, KLT)
+    frame(node)
+    node.latest_rx -= node.stale_s + 1.0
+    frame(node)
+    assert len(msgs(node, '/target_pose_left')) == 2 and len(msgs(node, '/target_pose_right')) == 2
+    np.testing.assert_allclose(xyz(msgs(node, '/target_pose_left')[1].pose.position),
+                               xyz(msgs(node, '/target_pose_left')[0].pose.position))

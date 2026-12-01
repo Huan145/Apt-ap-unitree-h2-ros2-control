@@ -10,7 +10,10 @@ MEASURED hands (FK of /joint_states) are within --tol of the commanded pose,
 not on a timer:
 
   1 wide      one move straight to a FIXED pose, --wide X Y Z for the left hand (right: -Y),
-              pelvis frame, independent of the targets; position only, orientation free.
+              pelvis frame, independent of the targets; position only, orientation free. The end pose
+              is solved from WIDE_SEED (elbows bent; the arms-down start has straight elbows -> the IK
+              twisted the arms); the hands then go there on a straight line (CARRY_STEPS IK knots seeded
+              on the joint-space line to that end pose): up and out beside the body, never over the table.
               A via point for clearance only: ends as soon as the hands settle, however far off.
   2 standoff  exactly the target position, IDENTITY hand orientation (palms facing each
               other, fingers forward); live: replanned when a /target_pose moved (--replan-mm/deg)
@@ -168,6 +171,13 @@ HOME_POSE_DICT = {n: 0.0 for n in ["left_shoulder_pitch_joint", "right_shoulder_
                                    "left_wrist_yaw_joint", "right_wrist_yaw_joint"]}
 HOME_POSE_DICT.update({"left_shoulder_roll_joint": 0.15, "right_shoulder_roll_joint": -0.15,
                        "left_elbow_joint": 1.5, "right_elbow_joint": 1.5})
+# Pickup 'wide' IK seed = the old start pose (UNITREE_H2_CFG arm defaults, elbows bent) - only the solver's
+# starting guess, the arms never go there. Seeded from the arms-down pose (elbows near straight = IK
+# singularity), the position-only IK ended in twisted arms.
+WIDE_SEED_DICT = {n: 0.0 for n in HOME_POSE_DICT}
+WIDE_SEED_DICT.update({"left_shoulder_pitch_joint": 0.28, "right_shoulder_pitch_joint": 0.28,
+                       "left_shoulder_roll_joint": 0.16, "right_shoulder_roll_joint": -0.16,
+                       "left_elbow_joint": 0.52, "right_elbow_joint": 0.52})
 # Phase machine
 PHASES = ["wide", "standoff", "pinch", "tilt", "carry", "grip", "hold",   # grip: --place-only --from measured
           "lower", "unload", "wide", "home", "done"]       # place: wide = phase 1's pose
@@ -525,15 +535,24 @@ class PickupSequencer(Node):
         arm.planned_for = self.targets[arm.side]
         arm.busy = True
         goal = self.place_goal(arm) if self.phase >= PHASES.index("grip") else self.phase_goal(arm)
-        arm.thread = threading.Thread(target=self.plan, args=(arm, self.name, self.base_q(), goal), daemon=True)
+        seed = (np.array([WIDE_SEED_DICT[n] for n in arm.names])
+                if self.name == "wide" and self.phase < PHASES.index("grip") else None)   # pickup wide
+        arm.thread = threading.Thread(target=self.plan, args=(arm, self.name, self.base_q(), goal, seed), daemon=True)
         arm.thread.start()
 
-    def plan(self, arm, name, q, goal):
+    def plan(self, arm, name, q, goal, seed=None):
         """IK thread (like H2_ik_node): solve, then hand the result to tick() via commit()."""
         data = self.model.createData()
         if name == "carry":
             pos, rot, q_end = self.carry_target(data, q, arm)
             res, knots = self.line_path(data, arm, q, pos, rot, q_end)
+        elif seed is not None:      # pickup wide: end pose solved from the seed, hands on a straight line to it
+            (pos, rot), knots = goal, None
+            qs = q.copy()
+            qs[arm.q_idx] = seed
+            res = self.ik(data, arm, qs, pos, rot)
+            if res is not None and res != "reject":
+                res, knots = self.line_path(data, arm, q, pos, rot, q_end=res[0])
         elif name in PATHS:
             (pos, rot), knots = goal, None
             res, knots = self.line_path(data, arm, q, pos, rot)

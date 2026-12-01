@@ -25,7 +25,15 @@ applied command on --applied-topic arrives. Optional: --ramp/--hold ease all
 joints into the default pose first (off by default); arm targets that arrive
 before "Policy active" are ignored.
 
-HEAD PITCH OVERRIDE (same behaviour as h2_fullbody_controller.py):
+HEAD COMMAND (policies trained with the head_cmd input - policy_io.json lists it):
+  - The policy moves the head itself; head_cmd tells it where to. At every takeover the command
+    starts at the MEASURED head angle (no snap), then slews at --head-rate rad/s to the latest
+    std_msgs/Float64 on /head_pitch_cmd, clamped to the trained HEAD_CMD_MIN..HEAD_CMD_MAX
+    (0 = straight, 0.61 = 35 deg down). It holds its last value - no timeout, no release.
+    ros2 topic pub --once /head_pitch_cmd std_msgs/msg/Float64 "{data: 0.61}"   # camera on the box
+    ros2 topic pub --once /head_pitch_cmd std_msgs/msg/Float64 "{data: 0.0}"    # straight (walking)
+
+HEAD PITCH OVERRIDE (older policies without head_cmd; same behaviour as h2_fullbody_controller.py):
   - std_msgs/Float64 on /head_pitch_cmd (radians, joint angle). While commands
     arrive, head_pitch_joint follows them at --head-rate rad/s, clamped to
     [--head-min, --head-max], starting from the MEASURED head angle (no jump).
@@ -53,7 +61,7 @@ commands from its next step. Anything else -> standby again (policy stops; state
 Subscribes: /joint_states (JointState), /imu (sensor_msgs/Imu, pelvis-mounted),
             /arm_targets (JointState, 14 arm joints),
             /load_expected (std_msgs/Bool, from the sequencer; False until received),
-            /head_pitch_cmd (std_msgs/Float64, optional head override)
+            /head_pitch_cmd (std_msgs/Float64: head command, or the head override for older policies)
             --applied-topic (/joint_command, JointState): arm values to hold without /arm_targets
             --mode-topic (/control_mode_active, std_msgs/String, latched): with --standby
 Publishes:  /joint_command (JointState, 31 joints, radians)
@@ -91,6 +99,7 @@ IMU_MAX_LAG_S = 0.02  # --clock stamp: skip a step if IMU and joint_states stamp
 START_TOL = 0.1       # rad; warn if a joint starts further than this from the training start pose
 ARM_FRESH_S = 0.5     # wall s; /arm_targets older than this -> hold the last applied arm values
 HEAD_PITCH_JOINT = "head_pitch_joint"
+HEAD_CMD_MIN, HEAD_CMD_MAX = 0.0, 0.61   # head_cmd range trained in h2_balance (commands.py HEAD_CMD_RANGE)
 
 # <repo>/nodes/control/this_file.py -> <repo>/models/h2_balance_box_pickup/
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -132,11 +141,13 @@ class BalanceController(Node):
             "arm_target": lambda: self.arm_target,
             "actions": lambda: self.last_action,
             "load_expected": lambda: [self.load_expected],
+            "head_cmd": lambda: [self.head_cmd],
         }
         unknown = [n for n, _ in self.obs_terms if n not in builders]
         if unknown:
             raise RuntimeError(f"policy obs terms {unknown} have no deployment builder - update the controller")
         self.builders = [(n, dim, builders[n]) for n, dim in self.obs_terms]
+        self.head_cmd_mode = any(n == "head_cmd" for n, _ in self.obs_terms)   # else: the old head override
 
         self.policy = torch.jit.load(policy_path, map_location="cpu").eval()
         self.obs_dim = sum(d for _, d in self.obs_terms)
@@ -167,6 +178,8 @@ class BalanceController(Node):
         self.head_cur = 0.0             # angle currently commanded by the override
         self.head_last_t = None         # control-clock time of the last valid command
         self.head_released_logged = False
+        self.head_cmd = 0.0             # head_cmd mode: commanded head pitch (policy input), slewed
+        self.head_goal = None           # head_cmd mode: latest /head_pitch_cmd (None = hold head_cmd)
         self.now = None                 # control-clock time of the latest control step
 
         if clock == "stamp":
@@ -195,8 +208,10 @@ class BalanceController(Node):
             + f" | {len(self.act_names)} policy joints + {len(self.arm_names)} arm joints @ {self.hz:.0f} Hz "
             + ("of /joint_states stamp time (sim time in Isaac Sim)" if clock == "stamp" else "wall clock")
             + f" -> {cmd_topic}"
-            + (f" | head override on {head_topic} [{self.head_min:+.2f},{self.head_max:+.2f}] rad, "
-               f"{self.head_rate} rad/s, timeout {self.head_timeout}s" if self.head_act_i is not None else "")
+            + ((f" | head command on {head_topic} [{HEAD_CMD_MIN:+.2f},{HEAD_CMD_MAX:+.2f}] rad, "
+                f"{self.head_rate} rad/s, starts at the measured angle" if self.head_cmd_mode else
+                f" | head override on {head_topic} [{self.head_min:+.2f},{self.head_max:+.2f}] rad, "
+                f"{self.head_rate} rad/s, timeout {self.head_timeout}s") if self.head_act_i is not None else "")
             + ("" if self.active else f" | STANDBY until '{mode_name}' on {mode_topic}"))
 
     # ── Inputs ──────────────────────────────────────────────────────────────
@@ -233,7 +248,7 @@ class BalanceController(Node):
             self.last_action[:] = 0.0                  # fresh start, as at a training episode start
             self.next_step = None
             self.arm_holding = False                   # re-log which arm source is used
-            self.head_override, self.head_need_init, self.head_target, self.head_last_t = False, False, None, None
+            self.reset_head()
             self.active = True
             self.get_logger().info(f"[MODE] balance policy TAKES CONTROL (fresh state)")
             if self.policy_active:
@@ -249,6 +264,13 @@ class BalanceController(Node):
 
     def cb_head(self, msg):
         v = float(msg.data)
+        if self.head_cmd_mode:                         # new goal for the head command (held; NaN ignored)
+            if math.isfinite(v):
+                g = float(np.clip(v, HEAD_CMD_MIN, HEAD_CMD_MAX))
+                if self.head_goal is None or abs(g - self.head_goal) > 1e-3:
+                    self.get_logger().info(f"[HEAD] command -> {g:+.3f} rad" + ("" if g == v else f" (asked {v:+.3f})"))
+                self.head_goal = g
+            return
         if not math.isfinite(v):                       # explicit release
             if self.head_override and self.head_target is not None:
                 self.get_logger().info("[HEAD] release requested -> returning to default")
@@ -266,6 +288,22 @@ class BalanceController(Node):
         if self.clock == "stamp":
             return self.last_stamp if self.last_stamp is not None else 0.0
         return time.monotonic()
+
+    def reset_head(self):
+        """Takeover / reset: override off; the head command restarts at the measured angle (no snap)."""
+        self.head_override, self.head_target, self.head_last_t = False, None, None
+        self.head_need_init = self.head_cmd_mode
+        self.head_goal = None
+
+    def update_head_cmd(self):
+        """head_cmd mode, every control step before the obs: start at the measured angle, then slew to the goal."""
+        if self.head_need_init:
+            self.head_cmd = float(np.clip(self.q[self.head_q_i], HEAD_CMD_MIN, HEAD_CMD_MAX))
+            self.head_need_init = False
+            self.get_logger().info(f"[HEAD] command starts at the measured {self.head_cmd:+.3f} rad")
+        if self.head_goal is not None:
+            step = self.head_rate * self.step_dt
+            self.head_cmd += float(np.clip(self.head_goal - self.head_cmd, -step, step))
 
     def update_head(self, now):
         """Advance the override by one control step; head angle to command, or None (policy owns it)."""
@@ -368,11 +406,13 @@ class BalanceController(Node):
             if not self.policy_active:
                 return
         self.update_arm_source()
+        if self.head_cmd_mode:
+            self.update_head_cmd()
 
         obs = np.concatenate([np.asarray(f(), dtype=np.float32).ravel() for _, _, f in self.builders])
         with torch.no_grad():
             action = self.policy(torch.from_numpy(obs)[None])[0].numpy().astype(np.float64)
-        head = self.update_head(now)
+        head = None if self.head_cmd_mode else self.update_head(now)
         if head is not None:
             # express the override in action space: offset + scale * action == head,
             # so last_action (an observation) matches what is really commanded
@@ -392,7 +432,7 @@ class BalanceController(Node):
         self.t_arm = self.applied_arm = None
         self.arm_holding = False
         self.load_expected = 0.0
-        self.head_override, self.head_need_init, self.head_target, self.head_last_t = False, False, None, None
+        self.reset_head()
 
     def check_start_pose(self):
         """One-time warning if the robot doesn't start where every training episode did."""
@@ -419,6 +459,7 @@ class BalanceController(Node):
             self.publish(self.joint_names, self.startup_q + a * (self.default_pos - self.startup_q))
         if t >= self.ramp_s + self.hold_s:
             self.policy_active = True
+            self.reset_head()
             self.arm_target = self.q[self.arm_idx].copy()   # hold where the arms ARE (pickup start: = training default)
             off = np.abs(self.arm_target - self.default_pos[self.arm_idx]).max()
             self.get_logger().info(f"Policy active - arms held at their measured pose (max {off:.2f} rad from the "
@@ -454,10 +495,12 @@ def main():
                    help="wait for --mode-name on --mode-topic before running the policy (use with h2_control_mux.py)")
     p.add_argument("--mode-topic", default="/control_mode_active", help="latched std_msgs/String from h2_control_mux.py")
     p.add_argument("--mode-name", default="balance", help="the mux mode that gives this node control")
-    p.add_argument("--head-topic", default="/head_pitch_cmd", help="std_msgs/Float64 head pitch override (rad)")
+    p.add_argument("--head-topic", default="/head_pitch_cmd",
+                   help="std_msgs/Float64 head pitch (rad): head command, or override for older policies")
     p.add_argument("--head-min", type=float, default=-0.5, help="head override lower clamp (rad) - check URDF limits")
     p.add_argument("--head-max", type=float, default=0.7, help="head override upper clamp (rad) - check URDF limits")
-    p.add_argument("--head-rate", type=float, default=0.5, help="head override slew rate (rad/s)")
+    p.add_argument("--head-rate", type=float, default=0.5,
+                   help="head command / override slew rate (rad/s); trained 0.3-0.8")
     p.add_argument("--head-timeout", type=float, default=1.0,
                    help="release the head override after this long without a command (s, control clock)")
     args = p.parse_args()

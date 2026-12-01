@@ -140,7 +140,8 @@ RGB + depth + mask ─► Selector ─┬─► ESTIMATION  from scratch: severa
 - `pose_estimation_timeout_ms` (estimation node, default 5000) is a watchdog on one estimation.
 - Seen with the 177k-triangle table and `reset_period` 5000: `/tracking/output` valid for ~5 s, then NaN for 2–9 s,
   repeating. Reading: NaN while an estimation runs (or hits the 5 s watchdog); the light box mesh hides it. The
-  visualizer skips NaN and keeps the last good pose.
+  visualizer skips NaN and keeps the last good pose for the grasp targets, but after `stale_s` (default 1 s, wall time;
+  `-p stale_s:=2.0`) without a new valid detection it stops drawing the wireframe (a "pose stale" note instead).
 - **Walking.** Tracking must follow large frame-to-frame motion with one refine step per frame, an estimation takes
   seconds and its result is already old when it arrives, and the pose is stamped in the pelvis frame of the image
   time. Live pose can lag during a walk: latch the pose while standing and walk on odometry
@@ -171,7 +172,8 @@ RGB + depth + mask ─► Selector ─┬─► ESTIMATION  from scratch: severa
 
 ## Tests
 
-`pytest tests/perception` (46 tests; the navigation tests are in `arrival_navigator.md`, no ROS needed: small stand-ins for rclpy/messages/TF). They pin the
+`pytest tests/perception` (49 tests; the navigation tests are in `arrival_navigator.md`, no ROS needed: small stand-ins for rclpy/messages/TF). They pin the
 grasp poses of the unmodified visualizer for 5 box yaws, the pose-mode transform and timestamp, the size
 gate, NaN poses being skipped, the mask node switching, the label lookup (including the lab's real Isaac Sim 5.1
-label map), the switcher's retry/lock behaviour and the mesh checker (including `--flatten`).
+label map), the switcher's retry/lock behaviour, the mesh checker (including `--flatten`), and that a stale pose is not drawn but
+still published as a grasp target.
