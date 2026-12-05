@@ -1,0 +1,19 @@
+# File produced by Open Asset Import Library (http://www.assimp.sf.net)
+# (assimp v5.4.0)
+
+newmtl Wood_Pressed_A_HeavyDutyPackingTable_C
+Kd 1 0.999989986 0.999989986
+illum 1
+
+newmtl Wood_Laminate_Gray_A_HeavyDutyPackingTable_C
+Kd 0.902017295 0.902008235 0.902008235
+illum 1
+
+newmtl Metal_Glossy_A_HeavyDutyPackingTable_C
+Kd 1 1 1
+illum 1
+
+newmtl MetalPainted_Gray_Glossy_A_HeavyDutyPackingTable_C
+Kd 0.169884145 0.169882447 0.169882447
+illum 1
+

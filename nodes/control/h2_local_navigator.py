@@ -21,27 +21,31 @@ Plan (pelvis frame, from the box estimate):
   n  box normal pointing at the robot (perpendicular to the grasp axis, i.e.
      along the box center line between the two grasp faces)
   T  goal       = box + standoff_x * n
-  P  pre-point  = box + (standoff_x + pre_dist) * n
-  off the line (|lateral| > line_capture) and P ahead, > goto_min_dist away:
-        face P (yaw), walk to P (x)
-  otherwise: back off if closer than the goal (x), else square up (yaw) /
+  APPROACH (box center further than align_dist): aim at the box center (yaw,
+        within aim_tol), walk straight at it (x) until align_dist away
+  FINAL ALIGN (from then on; back to APPROACH if it ends up align_dist + 0.4
+        away): back off if closer than the goal (x), else square up (yaw) /
         sidestep onto the line (y), whichever keeps the box in the image
         (fresh poses beat memory, square-up first if both or neither), and
-        walk in (x) only once square and on the line
+        walk in (x) to the standoff only once square and on the line
   all within tolerance on done_obs consecutive observations -> succeeded
   (confirming observations allow tol * confirm_hyst: estimate noise)
 
 Box not in view:
   - poses whose center is too close to the image edge (a partly visible box
-    gives wrong poses) are ignored, counted as edge=, but remembered as the
-    direction to turn to
+    gives wrong poses) are ignored, counted as edge=; a side edge is
+    remembered as the direction to turn to, a top/bottom edge makes the head
+    re-aim
+  - an observation that jumps from the remembered box (obs_jump, obs_jump_ang)
+    is only acted on once the next observation confirms it
   - no stationary pose within look_s: if the box was seen before, plan from
     its remembered position (odometry, else dead reckoning of the pulses), so
     a turn or sidestep that takes it out of the image does not stop the run;
     if it should be in view: turn towards an edge pose if there was one;
     NaN poses (FoundationPose sees something it cannot fit): wait, fail after
     lost_grace_s; nothing at all for 2 * look_s: the memory is wrong, scan
-  - never seen: SCAN, first tilting the head to scan_head, then in scan_step
+  - never seen: SCAN, first tilting the head so the camera looks scan_look_down
+    below horizontal, then in scan_step
     turns (towards an edge pose if there was one); fail after scan_max of
     turning without seeing it
 
@@ -88,13 +92,11 @@ PARAMS = dict(
     odom_frame="odom",        # fixed frame for pulse progress ("" = off); sim: world
     # goal geometry
     standoff_x=0.38,          # goal: box center -> pelvis along the box normal, m
-    pre_dist=0.30,            # pre-point this much further out on the center line
-    line_capture=0.15,        # |lateral offset| above this -> go via the pre-point
-                              # (x2 once on the line: no flip-flopping)
-    goto_min_dist=0.6,        # ...but only if it is this far away and ahead
-    goto_gate=15.0 * DEG,     # face the pre-point within this before walking to it
+    align_dist=0.65,          # m, box center -> pelvis where the straight walk stops
+                              # and the final alignment starts
+    aim_tol=10.0 * DEG,       # approach: turn at the box first if it is further off
     # motion limits (policy only moves at or above the minimums)
-    v_min=0.20, v_max=0.30,   # m/s; backward and sideways always use v_min
+    v_min=0.2, v_max=0.45,   # m/s; backward and sideways always use v_min
     w_min=0.70, w_max=0.70,   # rad/s
     kp_lin=1.0, kp_ang=1.5,   # pulse speed = clamp(kp * error, min, max)
     walk_gain=1.0,            # actual / commanded walking speed (pulse timing)
@@ -110,7 +112,9 @@ PARAMS = dict(
     settle_s=0.4,             # after a pulse, only use frames stamped this much later
     obs_min_msgs=3,           # stationary poses averaged per observation
     obs_avg=3,                # with odometry: observations averaged in odom_frame
-    obs_jump=0.10,            # ...restarted when the box estimate jumps by more, m
+    obs_jump=0.10,            # a box estimate that moves more than this (m) or turns
+    obs_jump_ang=20.0 * DEG,  # more than this is only believed when the next
+                              # observation confirms it (the box does not move)
     done_obs=2,               # consecutive in-tolerance observations to succeed
     confirm_hyst=1.4,         # tolerance factor on the confirming observations
     nav_timeout_s=180.0,      # whole run, sim s
@@ -119,10 +123,13 @@ PARAMS = dict(
     # view gate / search (camera: fx 412.31, 720 px -> 41 deg half FOV)
     fov_half=41.0 * DEG, view_margin=4.0 * DEG, view_min=10.0 * DEG,
     box_half=0.24,            # m, half the box width (0.48): it must fit in the image
+    fov_half_v=30.0 * DEG,    # vertical half FOV = atan(height / 2 / fy): CHECK camera_info
+    box_half_v=0.075,         # m, half the box height (0.15)
     plan_margin=8.0 * DEG,    # a planned move must keep the box this far inside the limit
     scan_dir=1.0,             # +1 scan to the left
     scan_step=35.0 * DEG, scan_max=400.0 * DEG,
-    scan_head=0.30,           # rad, head pitch while scanning: sees near and far boxes
+    scan_look_down=20.0 * DEG,  # camera axis this far below horizontal while scanning
+                              # (set through TF: any mount; sees ~0.5 m to far)
     pose_lpf_alpha=0.35, min_horizontal_y=0.20,
     box_z_min=-0.30, box_z_max=0.50,   # m, plausible box center height (pelvis frame)
     # head aiming
@@ -191,8 +198,11 @@ class H2LocalNavigator(Node):
         self.head_cmd = self.head_q = self.head_img_err = None
         self.obs_hist = deque(maxlen=max(1, self.obs_avg))
         self.lead = dict(yaw=self.turn_lead, x=self.walk_lead, y=self.walk_lead)
-        self.last_pulse, self.on_line = None, False
+        self.last_pulse, self.final = None, False
         self.edge, self.scanned, self.dr = None, 0.0, [0.0, 0.0, 0.0]
+        self.suspect = self.vedge = None
+        self.nan_run, self.nan_since = 0, None
+        self.scan_pitched = False
         self.last_cmd, self.last_hb, self.stall_run = (0.0, 0.0, 0.0), None, 0
         self.n = dict(rx=0, acc=0, tf_fail=0, rej=0, nan=0, edge=0, fb=0, stall=0,
                       pulses=0, cmds=0)
@@ -219,7 +229,7 @@ class H2LocalNavigator(Node):
         self.publish_status()
         self.get_logger().info(
             f"H2 local navigator (stop-and-look) | standoff {self.standoff_x:.2f} m, "
-            f"pre-point +{self.pre_dist:.2f} m | v [{self.v_min},{self.v_max}] m/s, "
+            f"align from {self.align_dist:.2f} m | v [{self.v_min},{self.v_max}] m/s, "
             f"w [{self.w_min},{self.w_max}] rad/s | tol {self.pos_tol} m / "
             f"{self.yaw_tol / DEG:.1f} deg | settle {self.settle_s}s, "
             f"{self.obs_min_msgs} msgs/obs, done after {self.done_obs} obs | "
@@ -234,10 +244,20 @@ class H2LocalNavigator(Node):
         pose = msg.detections[0].results[0].pose.pose
         p, o = pose.position, pose.orientation
         if not all(map(math.isfinite, (p.x, p.y, p.z, o.x, o.y, o.z, o.w))):
-            self.n["nan"] += 1
-            self.get_logger().warn("[POSE] rejected: non-finite tracker output",
-                                   throttle_duration_sec=1.0)
+            self.n["nan"] += 1             # FoundationPose has no pose (estimating/lost)
+            if self.nan_run == 0:
+                self.nan_since = self.get_clock().now()
+            self.nan_run += 1
+            if self.nan_run == 30:
+                self.get_logger().warn("[POSE] FoundationPose is sending NaN poses "
+                                       "(no pose for the box)")
             return
+        if self.nan_run:
+            if self.nan_run >= 30:
+                self.get_logger().info(
+                    f"[POSE] valid poses again after {self.nan_run} NaN messages "
+                    f"({secs(self.get_clock().now() - self.nan_since):.1f}s)")
+            self.nan_run = 0
         T = self.lookup_pelvis_cam(msg.header.stamp)
         if T is None:
             self.n["tf_fail"] += 1
@@ -252,6 +272,16 @@ class H2LocalNavigator(Node):
             self.get_logger().warn(f"[VIEW] pose ignored: box center "
                                    f"{math.degrees(math.atan2(p.x, p.z)):+.0f} deg off "
                                    f"the camera axis", throttle_duration_sec=2.0)
+            return
+        if not self.view_ok(p.y, p.z, vertical=True):
+            # box at the top/bottom edge: wrong pose, but it says where to look
+            self.n["edge"] += 1
+            st = rclpy.time.Time.from_msg(msg.header.stamp).nanoseconds
+            if self.obs_after is not None and st >= self.obs_after:
+                self.vedge = math.atan2(p.y, p.z)
+            self.get_logger().warn(f"[VIEW] pose ignored: box center "
+                                   f"{math.degrees(math.atan2(p.y, p.z)):+.0f} deg "
+                                   f"below the image center", throttle_duration_sec=2.0)
             return
         y_h = (T[:3, :3] @ quat_to_rot(o)[:, 1])[:2]
         norm = float(np.linalg.norm(y_h))
@@ -331,14 +361,16 @@ class H2LocalNavigator(Node):
             return M
         return None
 
-    def view_ok(self, x, z, margin=0.0):
-        """Box center (camera optical x right, z forward) far enough inside the
-        image for the whole box to be in it (and margin more)."""
+    def view_ok(self, a, z, margin=0.0, vertical=False):
+        """Box center far enough inside the image for the whole box to be in it
+        (and margin more). a = camera optical x (right), or y (down) if vertical."""
         if z <= 0.05:
             return False
-        lim = max(self.fov_half - self.view_margin
-                  - math.atan2(self.box_half, math.hypot(x, z)), self.view_min)
-        return abs(math.atan2(x, z)) <= lim - margin
+        fov, half = ((self.fov_half_v, self.box_half_v) if vertical
+                     else (self.fov_half, self.box_half))
+        lim = max(fov - self.view_margin - math.atan2(half, math.hypot(a, z)),
+                  self.view_min)
+        return abs(math.atan2(a, z)) <= lim - margin
 
     def in_view(self, b, yaw=0.0, dx=0.0, dy=0.0, margin=0.0):
         """Would a box at pelvis-frame b be in view after turning by yaw or
@@ -383,30 +415,26 @@ class H2LocalNavigator(Node):
     # ---------------- planning ----------------
 
     def goal(self):
-        """Pelvis frame: goal T, pre-point P, robot's lateral offset from the
-        box center line, yaw error to be square to the box."""
+        """Pelvis frame: goal T, the robot's lateral offset from the box center
+        line, yaw error to be square to the box."""
         g, b = self.gy, np.array([self.bx, self.by])
         n = np.array([g[1], -g[0]])
         if np.dot(n, b) > 0:
             n = -n                                   # normal points box -> robot
         eyaw = wrap_half(math.atan2(g[1], g[0]) - math.pi / 2)
-        return (b + self.standoff_x * n, b + (self.standoff_x + self.pre_dist) * n,
-                float(np.dot(-b, g)), eyaw)
+        return b + self.standoff_x * n, float(np.dot(-b, g)), eyaw
 
     def plan(self):
         """Next pulse (axis, signed amount, why); axis None = in tolerance."""
-        T, P, lat, eyaw = self.goal()
-        d_pre = math.hypot(P[0], P[1])
-        capture = self.line_capture * (2.0 if self.on_line else 1.0)
-        bearing = math.atan2(P[1], P[0])
-        if (abs(lat) > capture and P[0] > 0 and d_pre > self.goto_min_dist and
-                (self.odom_pose() is not None
-                 or self.in_view((self.bx, self.by, self.bz), bearing,
-                                 margin=self.plan_margin))):
-            if abs(bearing) > self.goto_gate:
-                return "yaw", bearing, f"face pre-point (lat {lat:+.2f} m)"
-            return "x", d_pre, f"walk to pre-point (lat {lat:+.2f} m)"
-        self.on_line = True
+        T, lat, eyaw = self.goal()
+        d, bearing = math.hypot(self.bx, self.by), math.atan2(self.by, self.bx)
+        if self.final and d > self.align_dist + 0.4:
+            self.final = False                     # ended up far away: approach again
+        if not self.final and d > self.align_dist + self.pos_tol:
+            if abs(bearing) > self.aim_tol:
+                return "yaw", bearing, f"aim at the box ({d:.2f} m)"
+            return "x", d - self.align_dist, f"walk at the box ({d:.2f} m)"
+        self.final = True
         k = self.confirm_hyst if self.good else 1.0
         tol, ytol = self.pos_tol * k, self.yaw_tol * k
         if T[0] < -tol:                # too close to the box: back off before anything
@@ -444,7 +472,7 @@ class H2LocalNavigator(Node):
         self.heartbeat(now)
 
     def observe(self, now, settle=None):
-        self.pulse, self.edge = None, None
+        self.pulse = self.edge = self.vedge = None
         self.obs_after = (now + Duration(seconds=self.settle_s if settle is None
                                          else settle)).nanoseconds
         self.obs_n, self.obs_since, self.nan0 = 0, now, self.n["nan"]
@@ -453,6 +481,19 @@ class H2LocalNavigator(Node):
     def step_observe(self, now):
         self.publish_cmd(Twist(), "observe: standing still")
         if self.obs_n < self.obs_min_msgs:
+            if self.vedge is not None and self.head_enable:   # box at top/bottom edge
+                q = self.head_q if self.head_q is not None else (self.head_cmd or 0.0)
+                t = clamp(q + self.head_pitch_sign * self.vedge,
+                          self.head_pitch_min, self.head_pitch_max)
+                self.vedge = None
+                if self.head_cmd is None or abs(t - self.head_cmd) >= self.head_deadband:
+                    self.get_logger().info(f"[HEAD] box at the image edge: "
+                                           f"{t / DEG:+.1f} deg")
+                    self.head_cmd = t
+                    self.publish_head()
+                    self.obs_after = (now + Duration(seconds=self.settle_s)).nanoseconds
+                    self.obs_n = 0
+                    return
             mem = self.memory()
             b = (mem[0], mem[1], self.bz) if mem else None
             if (mem or self.rx_age() < self.look_s) and self.publish_head(
@@ -464,9 +505,12 @@ class H2LocalNavigator(Node):
             if waited >= self.look_s:
                 self.box_unseen(now, waited)
             return
-        self.scanned = 0.0
+        self.scanned, self.scan_pitched = 0.0, False
         self.learn_lead()
         fused = self.fuse_obs()
+        if not fused:                               # unconfirmed jump: look again
+            self.observe(now, settle=0.0)
+            return
         self.act(now, f" (avg of {fused})" if fused > 1 else "")
 
     def box_unseen(self, now, waited):
@@ -485,6 +529,7 @@ class H2LocalNavigator(Node):
                     self.get_logger().warn("[OBS] box not where it was remembered: "
                                            "dropping the memory, scanning")
                     self.obs_hist.clear()
+                    self.scan_pitched = False
                     self.observe(now)
                 elif waited > self.lost_grace_s:
                     nan = self.n["nan"] - self.nan0
@@ -501,9 +546,16 @@ class H2LocalNavigator(Node):
         if self.scanned >= self.scan_max:
             self.fail(f"box not found after turning {self.scanned / DEG:.0f} deg")
             return
-        if self.head_enable and self.head_cmd != self.scan_head:
-            self.head_cmd = self.scan_head          # look from the search pitch first
-            self.get_logger().info(f"[HEAD] scan pitch {self.scan_head / DEG:+.1f} deg")
+        T = self.lookup_pelvis_cam() if self.head_enable and not self.scan_pitched else None
+        if T is not None:                           # look from the search pitch first
+            self.scan_pitched = True
+            ax = T[:3, 2]                           # camera optical axis in the pelvis frame
+            down = math.atan2(-ax[2], math.hypot(ax[0], ax[1]))
+            q = self.head_q if self.head_q is not None else (self.head_cmd or 0.0)
+            self.head_cmd = clamp(q + self.head_pitch_sign * (self.scan_look_down - down),
+                                  self.head_pitch_min, self.head_pitch_max)
+            self.get_logger().info(f"[HEAD] scan pitch {self.head_cmd / DEG:+.1f} deg "
+                                   f"(camera {self.scan_look_down / DEG:.0f} deg down)")
             self.publish_head()
             self.observe(now)
             return
@@ -519,7 +571,7 @@ class H2LocalNavigator(Node):
 
     def act(self, now, note, fresh=True):
         axis, amount, why = self.plan()
-        T, _, lat, eyaw = self.goal()
+        T, lat, eyaw = self.goal()
         if axis is None and not fresh:                  # at the goal by memory only
             axis, amount, why = "yaw", math.atan2(self.by, self.bx), "turn to the box"
         self.publish_point(T)
@@ -583,14 +635,31 @@ class H2LocalNavigator(Node):
 
     def fuse_obs(self):
         """Store the observation in the fixed frame; with odometry average the
-        (static) box over the last obs_avg. Returns how many were averaged."""
+        (static) box over the last obs_avg. A jump from the memory is only
+        believed when the next observation confirms it. Returns how many
+        observations were averaged, 0 if this one waits for confirmation."""
         R, t = self.frame()
         B, G, h = t + R @ (self.bx, self.by), R @ self.gy, self.obs_hist
+        if h:
+            Bm = np.mean([b for b, _ in h], axis=0)
+            Gm = np.sum([g for _, g in h], axis=0)
+            d = float(np.linalg.norm(B - Bm))
+            ang = math.acos(min(1.0, abs(float(np.dot(G, Gm))) / np.linalg.norm(Gm)))
+            if d > self.obs_jump or ang > self.obs_jump_ang:
+                s = self.suspect
+                if s is None or (np.linalg.norm(B - s[0]) > self.obs_jump or
+                                 abs(float(np.dot(G, s[1]))) < math.cos(self.obs_jump_ang)):
+                    self.suspect = (B, G)
+                    self.get_logger().warn(
+                        f"[OBS] box jumped {d:.2f} m / {ang / DEG:.0f} deg from memory: "
+                        f"not moving until the next observation confirms it")
+                    self.bx, self.by, self.gy = self.memory()
+                    return 0
+                self.get_logger().info("[OBS] jump confirmed: restarting the memory")
+                h.clear()
+        self.suspect = None
         if self.odom_pose() is None:
             h.clear()                       # dead reckoning drifts: no averaging
-        elif h and np.linalg.norm(B - np.mean([b for b, _ in h], axis=0)) > self.obs_jump:
-            self.get_logger().info("[OBS] box estimate jumped: restarting the average")
-            h.clear()
         if h and np.dot(G, h[-1][1]) < 0:
             G = -G
         h.append((B, G))
@@ -727,15 +796,16 @@ class H2LocalNavigator(Node):
     def on_start(self, req, resp):
         self.start_time, self.good = self.get_clock().now(), 0
         self.obs_hist.clear()
-        self.last_pulse, self.on_line = None, False
-        self.scanned, self.dr = 0.0, [0.0, 0.0, 0.0]
+        self.last_pulse, self.final = None, False
+        self.scanned, self.dr, self.suspect = 0.0, [0.0, 0.0, 0.0], None
+        self.scan_pitched = False
         seen = self.bx is not None and self.rx_age() < 1.0
         if seen:
             self.publish_head(update=True)
         self.observe(self.start_time)
         resp.success = True
         if seen:
-            T, _, lat, eyaw = self.goal()
+            T, lat, eyaw = self.goal()
             resp.message = (f"Started: goal ({T[0]:.2f},{T[1]:.2f}) m, lateral "
                             f"{lat:+.2f} m, yaw error {eyaw / DEG:+.1f} deg")
         else:
@@ -807,7 +877,7 @@ class H2LocalNavigator(Node):
         if self.bx is None:
             geo = "box=none"
         else:
-            T, _, lat, eyaw = self.goal()
+            T, lat, eyaw = self.goal()
             geo = (f"box=({self.bx:+.3f},{self.by:+.3f},{self.bz:+.3f}) "
                    f"goal=({T[0]:+.3f},{T[1]:+.3f}) lat={lat:+.3f} "
                    f"yaw={eyaw / DEG:+.1f}deg")
