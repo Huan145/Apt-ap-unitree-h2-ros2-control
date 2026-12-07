@@ -45,6 +45,7 @@ Publishes:
 import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import Image, CameraInfo
+from sensor_msgs.msg import JointState
 from vision_msgs.msg import Detection3DArray
 from geometry_msgs.msg import PoseStamped
 from std_msgs.msg import String
@@ -337,6 +338,18 @@ class PoseOverlayVisualizerTracking(Node):
 
         self.tf_buffer   = tf2_ros.Buffer()
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
+
+        # Sim reset (Isaac Stop -> Play): sim time jumps back, tf2 rejects every newer transform as TF_OLD_DATA
+        # and lookups keep returning the previous run's Camera->pelvis (old head/waist pose) -> wrong grasp
+        # points. Watch the /joint_states stamps and clear the buffer when time goes backwards.
+        self._last_js_t = None
+        def _watch_time(msg, node=self):
+            t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+            if node._last_js_t is not None and t < node._last_js_t - 0.5:
+                node.tf_buffer.clear()
+                node.get_logger().warn(f'Sim time jumped back {node._last_js_t:.2f} -> {t:.2f} s: TF buffer cleared')
+            node._last_js_t = t
+        self.create_subscription(JointState, '/joint_states', _watch_time, 10)
 
         self.create_subscription(
             Detection3DArray, '/tracking/output', self.pose_callback, 10)
