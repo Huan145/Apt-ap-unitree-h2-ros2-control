@@ -21,10 +21,12 @@ Plan (pelvis frame, from the box estimate):
   n  box normal pointing at the robot (perpendicular to the grasp axis, i.e.
      along the box center line between the two grasp faces)
   T  goal       = box + standoff_x * n + lateral_offset * (robot's left)
-  APPROACH (box center further than align_dist): aim at the box center (yaw,
-        within aim_tol), walk straight at it (x) until align_dist away
-  FINAL ALIGN (from then on; back to APPROACH if it ends up align_dist + 0.4
-        away): back off if closer than the goal (x), else square up (yaw) /
+  P  approach point = box + approach_dist * n + lateral_offset * (robot's left),
+     in front of the box face, not at the box center
+  APPROACH (further than approach_tol from P): aim at P (yaw, within aim_tol),
+        walk straight at it (x)
+  FINAL ALIGN (from then on; back to APPROACH if it ends up approach_tol + 0.4
+        from P): back off if closer than the goal (x), else square up (yaw) /
         sidestep onto the line (y), whichever keeps the box in the image
         (fresh poses beat memory, square-up first if both or neither), and
         walk in (x) to the standoff only once square and on the line
@@ -97,8 +99,9 @@ PARAMS = dict(
     standoff_x=0.38,          # goal: box center -> pelvis along the box normal, m
     lateral_offset=0.0,       # m, end this far to the robot's LEFT of the box center
                               # line (+ left, - right; the box then appears on the other side)
-    align_dist=0.65,          # m, box center -> pelvis where the straight walk stops
-                              # and the final alignment starts
+    approach_dist=0.40,       # m, the approach walks to this point in front of the box
+                              # center (along the box normal), then the final alignment
+    approach_tol=0.10,        # m, within this of the approach point: final alignment
     aim_tol=10.0 * DEG,       # approach: turn at the box first if it is further off
     # motion limits (policy only moves at or above the minimums)
     v_min=0.2, v_max=0.45,    # m/s; backward always uses v_min
@@ -241,7 +244,7 @@ class H2LocalNavigator(Node):
         self.get_logger().info(
             f"H2 local navigator (stop-and-look) | standoff {self.standoff_x:.2f} m, "
             f"lateral offset {self.lateral_offset:+.2f} m (+ = robot's left), "
-            f"align from {self.align_dist:.2f} m | v [{self.v_min},{self.v_max}] m/s, "
+            f"approach point {self.approach_dist:.2f} m in front | v [{self.v_min},{self.v_max}] m/s, "
             f"w [{self.w_min},{self.w_max}] rad/s | tol {self.pos_tol} m / "
             f"{self.yaw_tol / DEG:.1f} deg | settle {self.settle_s}s, "
             f"{self.obs_min_msgs} msgs/obs, done after {self.done_obs} obs and "
@@ -428,29 +431,34 @@ class H2LocalNavigator(Node):
 
     # ---------------- planning ----------------
 
-    def goal(self):
-        """Pelvis frame: goal T (standoff_x in front of the box, lateral_offset to
-        the robot's left of its center line), the robot's distance to the left of
-        that offset line (lateral error), yaw error to be square to the box."""
+    def goal(self, standoff=None):
+        """Pelvis frame: goal T (standoff_x, or `standoff`, in front of the box,
+        lateral_offset to the robot's left of its center line), the robot's
+        distance to the left of that offset line (lateral error), yaw error to be
+        square to the box."""
         g, b = self.gy, np.array([self.bx, self.by])
         n = np.array([g[1], -g[0]])
         if np.dot(n, b) > 0:
             n = -n                                   # normal points box -> robot
         left = np.array([n[1], -n[0]])               # robot's left when it faces the box
-        eyaw = wrap_half(math.atan2(g[1], g[0]) - math.pi / 2)
-        return (b + self.standoff_x * n + self.lateral_offset * left,
+        eyaw = wrap(math.atan2(-n[1], -n[0]))   # turn to FACE the box (not just parallel
+                                                 # to it: it can arrive from the side)
+        s = self.standoff_x if standoff is None else standoff
+        return (b + s * n + self.lateral_offset * left,
                 float(np.dot(-b, left)) - self.lateral_offset, eyaw)
 
     def plan(self):
         """Next pulse (axis, signed amount, why); axis None = in tolerance."""
         T, lat, eyaw = self.goal()
-        d, bearing = math.hypot(self.bx, self.by), math.atan2(self.by, self.bx)
-        if self.final and d > self.align_dist + 0.4:
+        P = self.goal(self.approach_dist)[0]       # approach point in front of the box
+        d, bearing = math.hypot(*P), math.atan2(P[1], P[0])
+        if self.final and d > self.approach_tol + 0.4:
             self.final = False                     # ended up far away: approach again
-        if not self.final and d > self.align_dist + self.pos_tol:
+        if (not self.final and d > self.approach_tol
+                and not (d < 0.4 and abs(bearing) > math.pi / 2)):   # (overshot: align)
             if abs(bearing) > self.aim_tol:
-                return "yaw", bearing, f"aim at the box ({d:.2f} m)"
-            return "x", d - self.align_dist, f"walk at the box ({d:.2f} m)"
+                return "yaw", bearing, f"aim at the point in front of the box ({d:.2f} m)"
+            return "x", d, f"walk to the point in front of the box ({d:.2f} m)"
         self.final = True
         k = self.confirm_hyst if self.good else 1.0
         tol, ytol = self.pos_tol * k, self.yaw_tol * k
