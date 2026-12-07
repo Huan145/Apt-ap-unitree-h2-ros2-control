@@ -123,7 +123,7 @@ PARAMS = dict(
     obs_jump_ang=20.0 * DEG,  # more than this is only believed when the next
                               # observation confirms it (the box does not move)
     done_obs=2,               # consecutive in-tolerance observations to succeed
-    done_hold_s=5.0,          # s (sim) standing still and in tolerance before succeeding
+    done_hold_s=2.0,          # s (sim) standing still and in tolerance before succeeding
     still_pos=0.02, still_yaw=2.0 * DEG,  # odometry: moving more than this from where
                               # the robot stopped restarts the done_hold_s clock
     confirm_hyst=1.4,         # tolerance factor on the confirming observations
@@ -133,7 +133,7 @@ PARAMS = dict(
     # view gate / search (camera: fx 412.31, 720 px -> 41 deg half FOV)
     fov_half=41.0 * DEG, view_margin=4.0 * DEG, view_min=10.0 * DEG,
     box_half=0.24,            # m, half the box width (0.48): it must fit in the image
-    fov_half_v=30.0 * DEG,    # vertical half FOV = atan(height / 2 / fy): CHECK camera_info
+    fov_half_v=37.0 * DEG,    # vertical half FOV = atan(height / 2 / fy): CHECK camera_info
     box_half_v=0.075,         # m, half the box height (0.15)
     plan_margin=8.0 * DEG,    # a planned move must keep the box this far inside the limit
     scan_dir=1.0,             # +1 scan to the left
@@ -146,7 +146,7 @@ PARAMS = dict(
     head_enable=True, head_joint="head_pitch_joint",
     head_pitch_sign=1.0,      # +1: positive joint angle looks DOWN
     head_pitch_min=0.0,       # never look up: the box on a table is below the camera
-    head_pitch_max=0.5,
+    head_pitch_max=0.6,
     head_deadband=1.0 * DEG,  # at an observation: ignore smaller corrections
     head_reaim=8.0 * DEG,     # while waiting: re-aim if the box is this far off center
     head_hold_after_done=True,
