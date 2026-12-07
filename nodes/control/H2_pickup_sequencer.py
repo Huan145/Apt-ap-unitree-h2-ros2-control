@@ -43,7 +43,8 @@ be back in control first: /controller_select "balance"):
   8 unload    arms still; box-weight compensation (and the --from applied grip) fades out over
               --unload-time (2 s)
   9 wide      PLACE_WIDE (0.0, +-0.40, 0.25), position only: hands up and out, off the box
- 10 home      joint space to HOME_POSE = arms-down start pose of the walking policy
+ 10 home      to HOME_POSE = arms-down start pose of the walking policy, hands on a straight line
+              (IK knots; a joint-space move swung them forward into the table)
  11 done      hold HOME_POSE -> hand over to the no-box walking controller
 --place-only: the robot already holds the box (no pickup, no FoundationPose targets); box-weight
   compensation on from the start.
@@ -101,6 +102,7 @@ Subscribes: /target_pose_left, /target_pose_right (PoseStamped, pelvis frame, ha
             /joint_states + /imu
 Publishes:  /arm_targets (JointState, 14 arm joints, rad) at 50 Hz -> H2_balance_controller
             /load_expected (Bool): True from the start of carry (the lift), as in training
+            /sequencer_phase (String, latched JSON {pid, phase, n}): every phase change, for h2_orchestrator.py
 
 Usage:
   conda activate ik_env && source /opt/ros/jazzy/setup.bash && export ROS_DOMAIN_ID=99
@@ -201,6 +203,10 @@ SIM_QOS = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, durability=Durabili
                      history=HistoryPolicy.KEEP_ALL)
 
 
+LATCHED = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                     history=HistoryPolicy.KEEP_LAST, depth=1)
+
+
 def stamp_s(msg):
     return msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
 
@@ -280,6 +286,7 @@ class PickupSequencer(Node):
         self.place_requested = False
         self.create_subscription(String, "/sequencer_cmd", self.cb_cmd, 10)
         self.flag_pub = self.create_publisher(Bool, "/load_expected", 10)
+        self.phase_pub = self.create_publisher(String, "/sequencer_phase", LATCHED)
         self.applied = None                # --place-only: arm command applied now, {"L": (7,), "R": (7,)}
         self.measured_start = args.place_only and args.start_from == "measured"
         self.comp_t0 = None                # --from measured: the whole compensation fades in from here
@@ -298,6 +305,11 @@ class PickupSequencer(Node):
             self.get_logger().warning(t + s)
         else:
             self.get_logger().info(t + s)
+
+    def pub_phase(self, phase=None, **extra):
+        """Latched /sequencer_phase for h2_orchestrator.py; the pid tells one run from the next."""
+        self.phase_pub.publish(String(data=json.dumps(dict(pid=os.getpid(), phase=phase or self.name,
+                                                           n=self.phase + 1, **extra))))
 
     @property
     def name(self):
@@ -329,6 +341,7 @@ class PickupSequencer(Node):
         if self.last_stamp is not None and t < self.last_stamp - 1e-6:
             self.get_logger().error("Sim time jumped back (Stop/Play?) - stopping; rerun the sequencer")
             self.done = True
+            self.pub_phase("stopped", reason="sim time jumped back (Stop/Play)")
             return
         self.last_stamp = t
         frame = int(t * CONTROL_HZ + 1e-6)
@@ -519,9 +532,10 @@ class PickupSequencer(Node):
         if self.name == "unload":   # arms still; the load compensation ramps out (load_factor)
             self.commit(arm, arm.q_to.copy(), arm.goal, self.a.unload_time)
             return
-        if self.name == "home":     # joint space to the walking policy's arms-down pose
-            self.commit(arm, np.array([HOME_POSE_DICT[n] for n in arm.names]), None)
-            self.log(f"{arm.side} home: move {arm.dur:.2f}s")
+        if self.name == "home":     # hands on a straight line down to the walking policy's arms-down pose
+            arm.busy = True
+            arm.thread = threading.Thread(target=self.plan_home, args=(arm, self.base_q()), daemon=True)
+            arm.thread.start()
             return
         if self.name == "tilt":     # joint space, no IK
             q = arm.q_to.copy()
@@ -539,6 +553,25 @@ class PickupSequencer(Node):
                 if self.name == "wide" and self.phase < PHASES.index("grip") else None)   # pickup wide
         arm.thread = threading.Thread(target=self.plan, args=(arm, self.name, self.base_q(), goal, seed), daemon=True)
         arm.thread.start()
+
+    def plan_home(self, arm, q):
+        """home: straight hand line from wide to the arms-down hand position, IK knots seeded on the joint-space
+        line to HOME_POSE (ends exactly there). A plain joint-space move swung the hands forward into the table."""
+        data = self.model.createData()
+        home = np.array([HOME_POSE_DICT[n] for n in arm.names])
+        qh = q.copy()
+        qh[arm.q_idx] = home
+        pos, p0 = self.fk(data, qh, arm.ee)[0], self.fk(data, q, arm.ee)[0]
+        res, knots = self.line_path(data, arm, q, pos, None, q_end=home)
+        if res is None or arm.cancel.is_set():
+            return
+        if res == "reject":
+            self.log(f"{arm.side} home: straight path out of reach - joint-space move instead", warn=True)
+            knots = None
+        else:
+            knots[-1] = home
+        self.commit(arm, home, None, MIN_MOVE_S, knots)
+        self.log(f"{arm.side} home: hand {p0.round(3)} -> {pos.round(3)} on a straight line, move {arm.dur:.2f}s")
 
     def plan(self, arm, name, q, goal, seed=None):
         """IK thread (like H2_ik_node): solve, then hand the result to tick() via commit()."""
@@ -611,6 +644,7 @@ class PickupSequencer(Node):
             self.log(f"--place-only: box weight {self.a.box_mass:.1f} kg compensated from the start"
                      + (" | waiting for /sequencer_cmd place" if self.a.wait else ""))
             self.log(f"-> phase {self.phase + 1}: {self.name}")
+            self.pub_phase()
             if self.name not in WAIT:
                 for arm in self.arms:
                     self.start_plan(arm)
@@ -622,6 +656,7 @@ class PickupSequencer(Node):
             self.log(f"{side} target pos {p.round(3)} | rpy {Rotation.from_matrix(R).as_euler('xyz', degrees=True).round(1)} deg")
         self.check_targets()
         self.log(f"-> phase 1: {self.name}")
+        self.pub_phase()
         for arm in self.arms:
             self.start_plan(arm)
         if self.a.clock == "wall":
@@ -768,6 +803,7 @@ class PickupSequencer(Node):
         if self.name == "grip" and not self.measured_start:   # only for --place-only --from measured
             self.phase += 1
         self.log(f"-> phase {self.phase + 1}: {self.name}" + ("  | load_expected -> True" if self.name == "carry" else ""))
+        self.pub_phase()
         if self.name == "carry":
             self.load_t0 = now
             if self.kp is not None and self.a.box_mass > 0:
@@ -896,6 +932,7 @@ def main():
     except (RuntimeError, KeyboardInterrupt) as e:
         if isinstance(e, RuntimeError):
             node.get_logger().error(str(e))
+            node.pub_phase("error", reason=str(e))
     finally:
         for arm in node.arms:
             arm.cancel.set()

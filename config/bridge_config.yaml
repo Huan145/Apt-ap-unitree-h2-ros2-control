@@ -36,3 +36,13 @@ topics:
     type: sensor_msgs/msg/Image
     from_domain: 0
     to_domain: 99
+      
+  /active_target:
+    type: std_msgs/msg/String
+    from_domain: 99
+    to_domain: 0
+  
+  /foundationpose_status:
+    type: std_msgs/msg/String
+    from_domain: 0
+    to_domain: 99

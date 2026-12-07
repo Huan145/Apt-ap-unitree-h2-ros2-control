@@ -41,6 +41,12 @@ HEAD PITCH OVERRIDE (older policies, 105 inputs):
 Also new: on a backwards time jump (Isaac Stop -> Play while this node
 keeps running), integrator / last action / head override are reset.
 
+STANDBY (--standby, with h2_control_mux.py): runs no policy step and commands nothing until the mux reports
+--mode-name (default "walk") on /control_mode_active (latched). Then it takes over with a fresh state, as at a
+training episode start: last action 0, base velocity 0, cmd_vel 0, head command at the measured angle. Any other
+mode -> standby again.
+  python3 h2_fullbody_controller.py --standby --ros-args -r joint_command:=/joint_command_walk
+
 Confirmed against env.yaml (h2_flat, 2026-05-25_09-21-25 run):
   - sim.dt = 0.005, decimation = 4  -> policy runs at 50Hz, physics at 200Hz
   - actions.joint_pos: scale=0.5, offset=0.0, use_default_offset=True, joints=".*"
@@ -72,7 +78,7 @@ import torch
 from rclpy.node import Node
 from geometry_msgs.msg import Twist
 from sensor_msgs.msg import JointState, Imu
-from std_msgs.msg import Float64
+from std_msgs.msg import Float64, String
 from message_filters import Subscriber, TimeSynchronizer
 
 
@@ -88,6 +94,10 @@ _parser.add_argument("--policy", default="policy.pt",
                      help="policy filename inside models/ (default: policy.pt)")
 _parser.add_argument("--io", default="policy_io.json",
                      help="export_policy_io.py output inside models/, checked when present (default: policy_io.json)")
+_parser.add_argument("--standby", action="store_true",
+                     help="command nothing until --mode-name is on --mode-topic (h2_control_mux.py)")
+_parser.add_argument("--mode-name", default="walk", help="the mux mode that gives this node control")
+_parser.add_argument("--mode-topic", default="/control_mode_active", help="latched std_msgs/String from the mux")
 _args, _ = _parser.parse_known_args()
 POLICY_PATH = os.path.join(_MODELS_DIR, _args.policy)
 IO_PATH = os.path.join(_MODELS_DIR, _args.io)
@@ -197,6 +207,8 @@ class H2FullbodyController(Node):
         self._head_goal = None          # head_cmd policies: latest /head_pitch_cmd (None = hold)
         self._head_need_init = True     # head_cmd policies: start the command at the measured angle
 
+        self._active = not _args.standby   # STANDBY (--standby): no policy steps, no commands until selected
+
         # --- ROS interfaces ---
         sim_qos_profile = rclpy.qos.QoSProfile(
             reliability=rclpy.qos.ReliabilityPolicy.RELIABLE,
@@ -209,6 +221,12 @@ class H2FullbodyController(Node):
 
         self._head_subscription = self.create_subscription(
             Float64, g('head_pitch_topic'), self._head_callback, qos_profile=10)
+
+        if _args.standby:   # STANDBY: no policy steps, no commands until h2_control_mux.py selects this mode
+            self.create_subscription(String, _args.mode_topic, self._mode_callback, rclpy.qos.QoSProfile(
+                depth=1, reliability=rclpy.qos.ReliabilityPolicy.RELIABLE,
+                durability=rclpy.qos.DurabilityPolicy.TRANSIENT_LOCAL))
+            self._logger.info(f"STANDBY until '{_args.mode_name}' on {_args.mode_topic}")
 
         self._joint_publisher = self.create_publisher(
             JointState, 'joint_command', qos_profile=sim_qos_profile)
@@ -241,6 +259,19 @@ class H2FullbodyController(Node):
 
     def _cmd_vel_callback(self, msg):
         self._cmd_vel = msg
+
+    def _mode_callback(self, msg: String):
+        """STANDBY: own mode -> take control with a fresh state (as at a training episode start); else standby."""
+        want = msg.data.strip().lower() == _args.mode_name
+        if want and not self._active:
+            self._reset_state()
+            self._last_tick_time = self.get_clock().now().nanoseconds * 1e-9   # no dt across the standby
+            self._cmd_vel = Twist()            # a takeover starts standing; the navigators send their own commands
+            self._active = True
+            self._logger.info("[MODE] walking policy TAKES CONTROL (fresh state)")
+        elif not want and self._active:
+            self._active = False
+            self._logger.info(f"[MODE] '{msg.data}' -> STANDBY (no policy steps, not commanding)")
 
     def _head_callback(self, msg: Float64):
         v = float(msg.data)
@@ -329,6 +360,8 @@ class H2FullbodyController(Node):
 
         self._dt = (now - self._last_tick_time)
         self._last_tick_time = now
+        if not self._active:                      # STANDBY: the clock is followed, nothing is commanded
+            return
 
         self.forward(joint_state, imu)
 
