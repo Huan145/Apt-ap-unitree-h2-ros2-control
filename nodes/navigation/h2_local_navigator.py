@@ -118,7 +118,7 @@ PARAMS = dict(
     max_pulse_s=2.0,          # longest forward pulse before re-observing
     sidestep_max_s=2.0,       # longest sidestep pulse (policy trips on long ones)
     # observation / termination
-    pos_tol=0.04, yaw_tol=5.0 * DEG,
+    pos_tol=0.07, yaw_tol=5.0 * DEG,
     settle_s=0.4,             # after a pulse, only use frames stamped this much later
     obs_min_msgs=3,           # stationary poses averaged per observation
     obs_avg=3,                # with odometry: observations averaged in odom_frame
