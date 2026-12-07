@@ -90,7 +90,10 @@ PARAMS = dict(
     latch_pos_tol=0.05, latch_yaw_tol=math.radians(3),   # m, rad: the two halves of the window must agree this well
     latch_timeout_s=20.0,       # s (tracker gaps of 2-9 s were seen)
     # scan
-    scan_wait_s=3.0, scan_w=0.70, scan_dir=1.0, scan_max_deg=400.0, min_samples=3,
+    scan_wait_s=1.2,            # s (sim) standing still for a table pose before scanning: ~5 s wall at the sim's ~0.25x
+    scan_w=0.70, scan_dir=1.0,
+    min_samples=1,              # accepted poses (table centred) for SCAN to hand over; the latch is the stable check
+    scan_round_deg=360.0,       # turn this far in scan_dir (+1 = left), then this far the other way, then fail
     scan_center_deg=15.0,       # the scan turns until the table centre is this close to the camera axis, then hands over
                                 #    (at 5.5 m the whole table is only +-13 deg wide; poses at that range are too jumpy to wait for)
     scan_hold_s=6.0,            # s standing still after the poses stop (the tracker has gaps of 2-4 s) before sweeping on
@@ -610,8 +613,9 @@ class H2ArrivalNavigator(Node):
         p = self.p
         self.scanned += abs(wrap(r[2] - self.yaw_prev)) if self.yaw_prev is not None else 0.0
         self.yaw_prev = r[2]
-        if math.degrees(self.scanned) > p.scan_max_deg:
-            return self.fail(f'table not found after turning {math.degrees(self.scanned):.0f} deg ({self.n_rx} poses '
+        turned = math.degrees(self.scanned)
+        if turned > 2 * p.scan_round_deg:
+            return self.fail(f'table not found after turning {p.scan_round_deg:.0f} deg each way ({self.n_rx} poses '
                              f'received, {self.n_acc} accepted, {self.n_edge} ignored as too far off the camera axis): is '
                              f'/active_target "workstation" and {p.pose_topic} published?')
         self.publish_head()
@@ -635,7 +639,9 @@ class H2ArrivalNavigator(Node):
                 b = self.last_seen(r, now)[0]
                 wz, status = math.copysign(p.scan_w, b), f'scan: table at the image edge ({math.degrees(b):+.0f} deg), turning to it'
             else:
-                wz = p.scan_dir * p.scan_w if now - self.t_start >= p.scan_wait_s else 0.0
+                back = turned >= p.scan_round_deg                         # one round done: the other way
+                wz = (-1 if back else 1) * p.scan_dir * p.scan_w if now - self.t_start >= p.scan_wait_s else 0.0
+                status = f'scan: round {2 if back else 1} of 2, {turned:.0f}/{2 * p.scan_round_deg:.0f} deg turned, {len(self.samples)} poses'
         self.publish_cmd(0.0, 0.0, wz, status)
         self.heartbeat(r, None, status)
 
