@@ -3,8 +3,8 @@
 H2 Local Navigator — stop-and-look square approach to the KLT box.
 
 The walking policy only moves at |vx|,|vy| >= 0.2 m/s and |wz| >= 0.7 rad/s,
-and fresh box poses arrive only every ~1 s of sim time. Smooth proportional
-control is impossible, so the robot moves in discrete PULSES:
+and box poses lag and have gaps. Smooth proportional control is impossible,
+so the robot moves in discrete PULSES:
 
   OBSERVE  stand still; wait for poses stamped >= settle_s after the last
            motion (stationary frames only: no image/TF time skew), restart the
@@ -16,6 +16,15 @@ control is impossible, so the robot moves in discrete PULSES:
   observations in odom_frame, which cuts the per-frame axis noise, and the
   overrun after each stop is measured: the next pulse of that axis stops
   that much early (turn_lead / walk_lead are only the starting values).
+
+Image time: FoundationPose (Isaac ROS 4.4) tracks every frame but stamps each
+result with the image of the last full estimate, so a stamp repeats for a
+whole reset_period. A repeated stamp is replaced by arrival - pose_latency_s
+(the result is from the newest frame); a new stamp is kept (the estimate's own
+image). TF lookups and the settle_s rule then use the real image time, and a
+look does not wait for the next estimate. Confirming looks (a jump, the second
+in-tolerance look) need poses of a NEWER estimate (up to confirm_wait_s): the
+tracking after one wrong estimate stays wrong, so it cannot confirm itself.
 
 Plan (pelvis frame, from the box estimate):
   n  box normal pointing at the robot (perpendicular to the grasp axis, i.e.
@@ -118,9 +127,11 @@ PARAMS = dict(
     max_pulse_s=2.0,          # longest forward pulse before re-observing
     sidestep_max_s=2.0,       # longest sidestep pulse (policy trips on long ones)
     # observation / termination
-    pos_tol=0.07, yaw_tol=5.0 * DEG,
+    pos_tol=0.04, yaw_tol=5.0 * DEG,
     settle_s=0.4,             # after a pulse, only use frames stamped this much later
-    obs_min_msgs=3,           # stationary poses averaged per observation
+    pose_latency_s=0.05,      # s (sim), image -> tracking result: a repeated stamp
+                              # becomes arrival - this (see "Image time" above)
+    obs_min_msgs=1,           # stationary poses per observation
     obs_avg=3,                # with odometry: observations averaged in odom_frame
     obs_jump=0.10,            # a box estimate that moves more than this (m) or turns
     obs_jump_ang=20.0 * DEG,  # more than this is only believed when the next
@@ -130,8 +141,12 @@ PARAMS = dict(
     still_pos=0.02, still_yaw=2.0 * DEG,  # odometry: moving more than this from where
                               # the robot stopped restarts the done_hold_s clock
     confirm_hyst=1.4,         # tolerance factor on the confirming observations
+    confirm_wait_s=2.5,       # s (sim): a confirming look waits this long for a newer
+                              # FoundationPose estimate, then takes tracking poses
     nav_timeout_s=180.0,      # whole run, sim s
     look_s=3.0,               # no stationary pose this long -> box counts as unseen
+    far_dist=3.0, far_wait_s=1.0,  # remembered box further than far_dist (m): no pose
+                              # within far_wait_s (sim s) -> plan from memory at once
     lost_grace_s=8.0,         # box should be in view but no pose this long -> fail
     # view gate / search (camera: fx 412.31, 720 px -> 41 deg half FOV)
     fov_half=41.0 * DEG, view_margin=4.0 * DEG, view_min=10.0 * DEG,
@@ -208,6 +223,7 @@ class H2LocalNavigator(Node):
         self.obs_n = self.good = 0
         self.bx = self.by = self.bz = self.gy = None
         self.last_stamp = self.last_rx = self.gyro_z = None
+        self.fp_stamp = self.confirm_fp = None   # ns: newest estimate / to confirm
         self.head_cmd = self.head_q = self.head_img_err = None
         self.obs_hist = deque(maxlen=max(1, self.obs_avg))
         self.lead = dict(yaw=self.turn_lead, x=self.walk_lead, y=self.walk_lead)
@@ -217,8 +233,8 @@ class H2LocalNavigator(Node):
         self.still_ref = self.still_since = None   # odom pose / time the robot stood still
         self.nan_run, self.nan_since = 0, None
         self.scan_pitched = False
-        self.last_cmd, self.last_hb, self.stall_run = (0.0, 0.0, 0.0), None, 0
-        self.n = dict(rx=0, acc=0, tf_fail=0, rej=0, nan=0, edge=0, fb=0, stall=0,
+        self.last_cmd, self.last_hb = (0.0, 0.0, 0.0), None
+        self.n = dict(rx=0, acc=0, tf_fail=0, rej=0, nan=0, edge=0, fb=0, restamp=0,
                       pulses=0, cmds=0)
 
         self.tf_buffer = tf2_ros.Buffer()
@@ -275,6 +291,7 @@ class H2LocalNavigator(Node):
                     f"[POSE] valid poses again after {self.nan_run} NaN messages "
                     f"({secs(self.get_clock().now() - self.nan_since):.1f}s)")
             self.nan_run = 0
+        self.image_time(msg)
         T = self.lookup_pelvis_cam(msg.header.stamp)
         if T is None:
             self.n["tf_fail"] += 1
@@ -316,14 +333,11 @@ class H2LocalNavigator(Node):
         if self.gy is not None and np.dot(y_h, self.gy) < 0:
             y_h = -y_h                               # keep the axis sign stable
 
-        now = self.get_clock().now()
-        stamp = rclpy.time.Time.from_msg(msg.header.stamp)
-        if stamp.nanoseconds <= 0:
-            stamp = now
-        self.track_stamp(stamp)
+        now, stamp = self.get_clock().now(), rclpy.time.Time.from_msg(msg.header.stamp)
         self.last_rx, self.last_stamp = now, stamp   # last ACCEPTED pose
 
-        obs = self.obs_after is not None and stamp.nanoseconds >= self.obs_after
+        obs = (self.obs_after is not None and stamp.nanoseconds >= self.obs_after
+               and (self.confirm_fp is None or self.fp_stamp != self.confirm_fp))
         if self.bx is None or (obs and self.obs_n == 0):
             # first frame of a stationary observation: restart the filter
             self.bx, self.by, self.bz = map(float, raw)
@@ -343,17 +357,19 @@ class H2LocalNavigator(Node):
                 f"filt=({self.bx:.3f},{self.by:.3f},{self.bz:.3f}) "
                 f"axis=({self.gy[0]:.2f},{self.gy[1]:.2f}){' [obs]' if obs else ''}")
 
-    def track_stamp(self, stamp):
-        """Count poses whose stamp did not advance (tracker re-sending a frame)."""
-        if self.last_stamp is not None and stamp <= self.last_stamp:
-            self.n["stall"] += 1
-            self.stall_run += 1
+    def image_time(self, msg):
+        """Set msg.header.stamp to the image time (see "Image time" above): a new
+        stamp is kept, a repeated one (or none) becomes arrival - pose_latency_s.
+        fp_stamp (the newest estimate) also tells which estimate a pose follows."""
+        st = rclpy.time.Time.from_msg(msg.header.stamp).nanoseconds
+        now = self.get_clock().now().nanoseconds
+        if st > 0 and (self.fp_stamp is None or st > self.fp_stamp
+                       or now < self.fp_stamp):   # (or sim time went back)
+            self.fp_stamp = st                    # ns of the newest full estimate
             return
-        if self.stall_run >= 5:
-            self.get_logger().info(
-                f"[POSE] stamp jumped +{secs(stamp - self.last_stamp):.2f}s after "
-                f"{self.stall_run} messages with a non-advancing stamp")
-        self.stall_run = 0
+        self.n["restamp"] += 1
+        t = now - int(self.pose_latency_s * 1e9)
+        msg.header.stamp = rclpy.time.Time(nanoseconds=max(t, 0)).to_msg()
 
     def lookup_pelvis_cam(self, stamp=None):
         t = rclpy.time.Time() if stamp is None else rclpy.time.Time.from_msg(stamp)
@@ -497,8 +513,10 @@ class H2LocalNavigator(Node):
             self.step_observe(now)
         self.heartbeat(now)
 
-    def observe(self, now, settle=None):
+    def observe(self, now, settle=None, confirm=False):
+        """confirm: only poses that follow a newer FoundationPose estimate count."""
         self.pulse = self.edge = self.vedge = None
+        self.confirm_fp = self.fp_stamp if confirm else None
         self.obs_after = (now + Duration(seconds=self.settle_s if settle is None
                                          else settle)).nanoseconds
         self.obs_n, self.obs_since, self.nan0 = 0, now, self.n["nan"]
@@ -506,6 +524,9 @@ class H2LocalNavigator(Node):
 
     def step_observe(self, now):
         self.publish_cmd(Twist(), "observe: standing still")
+        if (self.confirm_fp is not None
+                and secs(now - self.obs_since) > self.confirm_wait_s):
+            self.confirm_fp = None              # no newer estimate: confirm on tracking
         if self.obs_n < self.obs_min_msgs:
             if self.vedge is not None and self.head_enable:   # box at top/bottom edge
                 q = self.head_q if self.head_q is not None else (self.head_cmd or 0.0)
@@ -528,6 +549,13 @@ class H2LocalNavigator(Node):
                 self.obs_n = 0                      # frames must show the new view
                 return
             waited = secs(now - self.obs_since)
+            if (mem and math.hypot(mem[0], mem[1]) > self.far_dist
+                    and waited >= self.far_wait_s):    # far: no pose is normal, walk on
+                self.learn_lead()
+                self.bx, self.by, self.gy = mem
+                self.act(now, f" (from memory: {math.hypot(mem[0], mem[1]):.1f} m away, "
+                              f"no pose for {waited:.1f}s)", fresh=False)
+                return
             if waited >= self.look_s:
                 self.box_unseen(now, waited)
             return
@@ -535,7 +563,7 @@ class H2LocalNavigator(Node):
         self.learn_lead()
         fused = self.fuse_obs()
         if not fused:                               # unconfirmed jump: look again
-            self.observe(now, settle=0.0)
+            self.observe(now, settle=0.0, confirm=True)
             return
         self.act(now, f" (avg of {fused})" if fused > 1 else "")
 
@@ -624,7 +652,8 @@ class H2LocalNavigator(Node):
             if self.good >= self.done_obs and self.held(now) >= self.done_hold_s:
                 self.succeed(T, eyaw, self.held(now))
             else:
-                self.observe(now, settle=0.0)       # keep checking on newer frames
+                self.observe(now, settle=0.0,       # keep checking; the confirming
+                             confirm=self.good < self.done_obs)   # look: newer estimate
             return
         self.good = 0
         self.publish_head(update=True)              # re-aim once per observation
