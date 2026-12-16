@@ -127,7 +127,7 @@ PARAMS = dict(
     max_pulse_s=2.0,          # longest forward pulse before re-observing
     sidestep_max_s=2.0,       # longest sidestep pulse (policy trips on long ones)
     # observation / termination
-    pos_tol=0.04, yaw_tol=5.0 * DEG,
+    pos_tol=0.09, yaw_tol=10.0 * DEG,
     settle_s=0.4,             # after a pulse, only use frames stamped this much later
     pose_latency_s=0.05,      # s (sim), image -> tracking result: a repeated stamp
                               # becomes arrival - this (see "Image time" above)
